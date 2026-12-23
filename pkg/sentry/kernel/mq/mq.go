@@ -86,13 +86,13 @@ type RegistryImpl interface {
 	// caller may open the queue with access, and returns true; if open is
 	// true, Get also opens the queue and returns a new FD for it. An error is
 	// returned if the check or the open fails.
-	Get(ctx context.Context, name string, access AccessType, block bool, flags uint32, open bool) (*vfs.FileDescription, bool, error)
+	Get(ctx context.Context, name string, access AccessType, flags uint32, open bool) (*vfs.FileDescription, bool, error)
 
 	// New creates a new inode and file description using the given queue,
 	// inserts the inode into the filesystem tree using the given name, and
 	// returns the file description. An error is returned if creation fails, or
 	// if the name already exists.
-	New(ctx context.Context, name string, q *Queue, access AccessType, block bool, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error)
+	New(ctx context.Context, name string, q *Queue, access AccessType, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error)
 
 	// Unlink removes the queue with given name from the registry, and returns
 	// an error if the name doesn't exist.
@@ -149,7 +149,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 
 	// Construct status flags.
 	var flags uint32
-	if opts.Block {
+	if !opts.Block {
 		flags = linux.O_NONBLOCK
 	}
 	switch opts.Access {
@@ -166,7 +166,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 	// With O_CREAT|O_EXCL, an existing queue is not opened, so EEXIST comes
 	// after the permission check and before any check that the open makes.
 	exclusive := opts.Create && opts.Exclusive
-	fd, ok, err := r.impl.Get(ctx, opts.Name, opts.Access, opts.Block, flags, !exclusive /* open */)
+	fd, ok, err := r.impl.Get(ctx, opts.Name, opts.Access, flags, !exclusive /* open */)
 	if err != nil {
 		return nil, err
 	}
@@ -190,13 +190,15 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 	if err != nil {
 		return nil, err
 	}
-	return r.impl.New(ctx, opts.Name, q, opts.Access, opts.Block, mode.Permissions(), flags)
+	return r.impl.New(ctx, opts.Name, q, opts.Access, mode.Permissions(), flags)
 }
 
 // newQueueLocked creates a new queue using the given attributes. If attr is nil
 // return a queue with default values, otherwise use attr to create a new queue,
 // and return an error if attributes are invalid.
 func (r *Registry) newQueueLocked(creds *auth.Credentials, attr *linux.MqAttr) (*Queue, error) {
+	// TODO(gvisor.dev/issue/136): Enforce RLIMIT_MSGQUEUE and the limit on
+	// the number of queues.
 	if attr == nil {
 		return &Queue{
 			maxMessageCount: int64(maxMsgDefault),
@@ -216,7 +218,7 @@ func (r *Registry) newQueueLocked(creds *auth.Credentials, attr *linux.MqAttr) (
 		return nil, linuxerr.EINVAL
 	}
 
-	if attr.MqMaxmsg > maxMsgHardLimit || (!creds.HasCapabilityIn(linux.CAP_SYS_RESOURCE, r.userNS) && (attr.MqMaxmsg > maxMsgLimit || attr.MqMsgsize > msgSizeLimit)) {
+	if attr.MqMaxmsg > maxMsgHardLimit || attr.MqMsgsize > msgSizeHardLimit || (!creds.HasCapabilityIn(linux.CAP_SYS_RESOURCE, r.userNS) && (attr.MqMaxmsg > maxMsgLimit || attr.MqMsgsize > msgSizeLimit)) {
 		return nil, linuxerr.EINVAL
 	}
 
@@ -285,8 +287,18 @@ type Queue struct {
 // descriptions, but not inodes, because we use inodes to retrieve the actual
 // queue, and only FDs are responsible for providing user functionality.
 type View interface {
-	// TODO: Add Send and Receive when mq_timedsend(2) and mq_timedreceive(2)
-	// are implemented.
+	// Send adds msg to the queue. It returns linuxerr.ErrWouldBlock if the
+	// queue is full. The caller must check that msg.Text is no longer than
+	// the queue's message size, and that msg.Priority is valid.
+	Send(msg *Message) error
+
+	// Receive removes the message with the highest priority from the queue,
+	// and returns it. Of the messages with this priority, it removes the
+	// oldest one. It returns linuxerr.ErrWouldBlock if the queue is empty.
+	Receive() (*Message, error)
+
+	// Attr returns the attributes of the queue. MqFlags is 0.
+	Attr() linux.MqAttr
 
 	// Flush checks if the calling process has attached a notification request
 	// to this queue, if yes, then the request is removed, and another process
@@ -296,42 +308,36 @@ type View interface {
 	waiter.Waitable
 }
 
-// ReaderWriter provides a send and receive view into a queue.
+// ReaderWriter is a view into a queue opened with O_RDWR.
 //
 // +stateify savable
 type ReaderWriter struct {
 	*Queue
-
-	block bool
 }
 
-// Reader provides a send-only view into a queue.
+// Reader is a view into a queue opened with O_RDONLY.
 //
 // +stateify savable
 type Reader struct {
 	*Queue
-
-	block bool
 }
 
-// Writer provides a receive-only view into a queue.
+// Writer is a view into a queue opened with O_WRONLY.
 //
 // +stateify savable
 type Writer struct {
 	*Queue
-
-	block bool
 }
 
 // NewView creates a new view into a queue and returns it.
-func NewView(q *Queue, access AccessType, block bool) (View, error) {
+func NewView(q *Queue, access AccessType) (View, error) {
 	switch access {
 	case ReadWrite:
-		return ReaderWriter{Queue: q, block: block}, nil
+		return ReaderWriter{Queue: q}, nil
 	case WriteOnly:
-		return Writer{Queue: q, block: block}, nil
+		return Writer{Queue: q}, nil
 	case ReadOnly:
-		return Reader{Queue: q, block: block}, nil
+		return Reader{Queue: q}, nil
 	default:
 		// This case can't happen, due to O_RDONLY flag being 0 and O_WRONLY
 		// being 1, so one of them must be true.
@@ -347,10 +353,7 @@ type Message struct {
 	msgEntry
 
 	// Text is the message's sent content.
-	Text string
-
-	// Size is the message's size in bytes.
-	Size uint64
+	Text []byte
 
 	// Priority is the message's priority.
 	Priority uint32
@@ -397,6 +400,60 @@ func (q *Queue) Flush(ctx context.Context) {
 		if q.subscriber != nil && pid == q.subscriber.pid {
 			q.subscriber = nil
 		}
+	}
+}
+
+// Send implements View.Send.
+func (q *Queue) Send(msg *Message) error {
+	q.mu.Lock()
+	if q.messageCount >= q.maxMessageCount {
+		q.mu.Unlock()
+		return linuxerr.ErrWouldBlock
+	}
+	// Keep q.messages sorted by decreasing priority, and messages with the
+	// same priority in the order they were sent.
+	e := q.messages.Back()
+	for e != nil && e.Priority < msg.Priority {
+		e = e.Prev()
+	}
+	if e == nil {
+		q.messages.PushFront(msg)
+	} else {
+		q.messages.InsertAfter(e, msg)
+	}
+	q.messageCount++
+	q.byteCount += uint64(len(msg.Text))
+	q.mu.Unlock()
+
+	q.queue.Notify(waiter.ReadableEvents)
+	return nil
+}
+
+// Receive implements View.Receive.
+func (q *Queue) Receive() (*Message, error) {
+	q.mu.Lock()
+	msg := q.messages.Front()
+	if msg == nil {
+		q.mu.Unlock()
+		return nil, linuxerr.ErrWouldBlock
+	}
+	q.messages.Remove(msg)
+	q.messageCount--
+	q.byteCount -= uint64(len(msg.Text))
+	q.mu.Unlock()
+
+	q.queue.Notify(waiter.WritableEvents)
+	return msg, nil
+}
+
+// Attr implements View.Attr.
+func (q *Queue) Attr() linux.MqAttr {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return linux.MqAttr{
+		MqMaxmsg:  q.maxMessageCount,
+		MqMsgsize: int64(q.maxMessageSize),
+		MqCurmsgs: q.messageCount,
 	}
 }
 
