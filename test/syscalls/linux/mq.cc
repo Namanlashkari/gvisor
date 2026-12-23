@@ -18,22 +18,27 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/poll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -42,8 +47,11 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
 #include "test/util/mount_util.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
@@ -761,6 +769,96 @@ TEST(MqTest, SendBlocksUntilReceive) {
   EXPECT_EQ(buf[0], 'b');
 }
 
+// WaitUntilSleeping returns true once the thread whose TID is published in tid
+// sleeps, or false after 10 seconds. The thread must publish its TID
+// immediately before the call that is expected to block.
+bool WaitUntilSleeping(const std::atomic<pid_t>& tid) {
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (absl::Now() < deadline) {
+    if (pid_t const t = tid.load(); t != 0) {
+      auto contents = GetContents(absl::StrCat("/proc/self/task/", t, "/stat"));
+      if (contents.ok()) {
+        const std::string& stat = contents.ValueOrDie();
+        const size_t end = stat.rfind(')');
+        if (end != std::string::npos && end + 2 < stat.size() &&
+            stat[end + 2] == 'S') {
+          return true;
+        }
+      }
+    }
+    sched_yield();
+  }
+  return false;
+}
+
+// Test that receivers that wait on an empty queue receive messages in the
+// order in which they started to wait.
+TEST(MqTest, ReceiversServedInOrder) {
+  // A save restarts the calls that wait, which may then wait again in a
+  // different order.
+  const DisableSave ds;
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(MqCreate(O_RDWR));
+  const mqd_t fd = queue.fd();
+
+  constexpr int kReceivers = 5;
+  char got[kReceivers] = {};
+  std::atomic<pid_t> tids[kReceivers] = {};
+  std::vector<std::unique_ptr<ScopedThread>> receivers;
+  for (int i = 0; i < kReceivers; i++) {
+    receivers.push_back(std::make_unique<ScopedThread>([fd, &got, &tids, i] {
+      std::vector<char> buf(kMsgSize);
+      tids[i].store(syscall(SYS_gettid));
+      EXPECT_THAT(mq_receive(fd, buf.data(), buf.size(), nullptr),
+                  SyscallSucceedsWithValue(1));
+      got[i] = buf[0];
+    }));
+    EXPECT_TRUE(WaitUntilSleeping(tids[i])) << "receiver " << i;
+  }
+  for (int i = 0; i < kReceivers; i++) {
+    const char msg = '0' + i;
+    EXPECT_THAT(mq_send(fd, &msg, 1, 0), SyscallSucceeds());
+  }
+  for (auto& receiver : receivers) {
+    receiver->Join();
+  }
+  EXPECT_EQ(std::string(got, kReceivers), "01234");
+}
+
+// Test that senders that wait on a full queue send their messages in the order
+// in which they started to wait.
+TEST(MqTest, SendersServedInOrder) {
+  // A save restarts the calls that wait, which may then wait again in a
+  // different order.
+  const DisableSave ds;
+  struct mq_attr attr = {};
+  attr.mq_maxmsg = 1;
+  attr.mq_msgsize = kMsgSize;
+  PosixQueue queue =
+      ASSERT_NO_ERRNO_AND_VALUE(MqOpen(O_RDWR | O_CREAT | O_EXCL, 0777, &attr));
+  const mqd_t fd = queue.fd();
+  ASSERT_THAT(mq_send(fd, "a", 1, 0), SyscallSucceeds());
+
+  constexpr int kSenders = 3;
+  std::atomic<pid_t> tids[kSenders] = {};
+  std::vector<std::unique_ptr<ScopedThread>> senders;
+  for (int i = 0; i < kSenders; i++) {
+    senders.push_back(std::make_unique<ScopedThread>([fd, &tids, i] {
+      const char msg = '0' + i;
+      tids[i].store(syscall(SYS_gettid));
+      EXPECT_THAT(mq_send(fd, &msg, 1, 0), SyscallSucceeds());
+    }));
+    EXPECT_TRUE(WaitUntilSleeping(tids[i])) << "sender " << i;
+  }
+  std::string got;
+  std::vector<char> buf(kMsgSize);
+  for (int i = 0; i <= kSenders; i++) {
+    EXPECT_THAT(mq_receive(fd, buf.data(), buf.size(), nullptr),
+                SyscallSucceedsWithValue(1));
+    got += buf[0];
+  }
+  EXPECT_EQ(got, "a012");
+}
+
 // Test that a signal interrupts a blocked mq_receive(3), which fails with
 // EINTR if the signal handler does not use SA_RESTART.
 TEST(MqTest, ReceiveInterrupted) {
@@ -886,6 +984,41 @@ TEST(MqTest, GetSetAttrErrors) {
   EXPECT_EQ(got.mq_flags, 0);
 }
 
+// Test that concurrent mq_setattr(3) calls that clear O_NONBLOCK each return
+// the flags that they replaced, so that exactly one of them returns O_NONBLOCK.
+TEST(MqTest, SetAttrConcurrent) {
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(MqCreate(O_RDWR));
+  const mqd_t fd = queue.fd();
+
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 200;
+  for (int round = 0; round < kRounds; round++) {
+    struct mq_attr set = {};
+    set.mq_flags = O_NONBLOCK;
+    ASSERT_THAT(mq_setattr(fd, &set, nullptr), SyscallSucceeds());
+
+    std::atomic<bool> start(false);
+    std::atomic<int> saw_nonblock(0);
+    {
+      std::vector<std::unique_ptr<ScopedThread>> threads;
+      for (int i = 0; i < kThreads; i++) {
+        threads.push_back(std::make_unique<ScopedThread>([&] {
+          while (!start.load()) {
+          }
+          struct mq_attr clear = {};
+          struct mq_attr old = {};
+          EXPECT_THAT(mq_setattr(fd, &clear, &old), SyscallSucceeds());
+          if (old.mq_flags == O_NONBLOCK) {
+            saw_nonblock++;
+          }
+        }));
+      }
+      start.store(true);
+    }
+    ASSERT_EQ(saw_nonblock.load(), 1) << "round " << round;
+  }
+}
+
 // Test that mq_open(3) sets the O_NONBLOCK file status flag only if it is in
 // oflag.
 TEST(MqTest, OpenNonblock) {
@@ -972,6 +1105,197 @@ TEST(MqTest, OpenMsgsizeHardLimit) {
   attr.mq_msgsize = (16 << 20) + 1;
   EXPECT_THAT(MqOpen(O_RDWR | O_CREAT | O_EXCL, 0777, &attr),
               PosixErrorIs(EINVAL));
+}
+
+// QueueTimes holds the timestamps of a queue.
+struct QueueTimes {
+  absl::Time atime;
+  absl::Time mtime;
+  absl::Time ctime;
+};
+
+// GetQueueTimes returns the timestamps of the queue that fd refers to.
+PosixErrorOr<QueueTimes> GetQueueTimes(mqd_t fd) {
+  struct stat st = {};
+  if (fstat(fd, &st) == -1) {
+    return PosixError(errno, "fstat");
+  }
+  return QueueTimes{absl::TimeFromTimespec(st.st_atim),
+                    absl::TimeFromTimespec(st.st_mtim),
+                    absl::TimeFromTimespec(st.st_ctim)};
+}
+
+// Test which calls update the timestamps of a queue.
+TEST(MqTest, Timestamps) {
+  // Linux may keep the timestamps of a queue with a granularity of a second.
+  constexpr absl::Duration kTick = absl::Milliseconds(1100);
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(MqCreate(O_RDWR | O_NONBLOCK));
+  const mqd_t fd = queue.fd();
+  std::vector<char> buf(kMsgSize + 1);
+  QueueTimes before = ASSERT_NO_ERRNO_AND_VALUE(GetQueueTimes(fd));
+
+  // Calls that fail, mq_getattr(3) and fcntl(2) do not update them.
+  absl::SleepFor(kTick);
+  EXPECT_THAT(mq_receive(fd, buf.data(), buf.size(), nullptr),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(mq_send(fd, buf.data(), kMsgSize + 1, 0),
+              SyscallFailsWithErrno(EMSGSIZE));
+  struct mq_attr attr = {};
+  EXPECT_THAT(mq_getattr(fd, &attr), SyscallSucceeds());
+  EXPECT_THAT(fcntl(fd, F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  QueueTimes after = ASSERT_NO_ERRNO_AND_VALUE(GetQueueTimes(fd));
+  EXPECT_EQ(after.atime, before.atime);
+  EXPECT_EQ(after.mtime, before.mtime);
+  EXPECT_EQ(after.ctime, before.ctime);
+
+  // mq_setattr(3) updates the access and change times, even if the flags do
+  // not change.
+  before = after;
+  absl::SleepFor(kTick);
+  ASSERT_THAT(mq_setattr(fd, &attr, nullptr), SyscallSucceeds());
+  after = ASSERT_NO_ERRNO_AND_VALUE(GetQueueTimes(fd));
+  EXPECT_GT(after.atime, before.atime);
+  EXPECT_EQ(after.mtime, before.mtime);
+  EXPECT_GT(after.ctime, before.ctime);
+
+  // mq_send(3) and mq_receive(3) update all three.
+  before = after;
+  absl::SleepFor(kTick);
+  ASSERT_THAT(mq_send(fd, "x", 1, 0), SyscallSucceeds());
+  after = ASSERT_NO_ERRNO_AND_VALUE(GetQueueTimes(fd));
+  EXPECT_GT(after.atime, before.atime);
+  EXPECT_EQ(after.mtime, after.atime);
+  EXPECT_EQ(after.ctime, after.atime);
+
+  before = after;
+  absl::SleepFor(kTick);
+  ASSERT_THAT(mq_receive(fd, buf.data(), buf.size(), nullptr),
+              SyscallSucceedsWithValue(1));
+  after = ASSERT_NO_ERRNO_AND_VALUE(GetQueueTimes(fd));
+  EXPECT_GT(after.atime, before.atime);
+  EXPECT_EQ(after.mtime, after.atime);
+  EXPECT_EQ(after.ctime, after.atime);
+}
+
+// Test that a new queue that holds up to n messages of up to s bytes is
+// charged n*48 + min(n, 32768)*48 + n*s bytes against RLIMIT_MSGQUEUE, as
+// getrlimit(2) describes for 64-bit systems. The charge goes to the real user
+// ID, and the limit holds even with CAP_SYS_RESOURCE.
+TEST(MqTest, RlimitMsgqueue) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_RESOURCE)));
+
+  const std::string name = "/" + NextTempBasename();
+  const uid_t uid = absl::GetFlag(FLAGS_scratch_uid);
+  const auto rest = [&] {
+    // Change the real user ID to a user with no queues. The effective user ID
+    // keeps its capabilities.
+    TEST_CHECK_SUCCESS(syscall(SYS_setresuid, uid, -1, -1));
+    const struct {
+      long maxmsg;
+      long msgsize;
+    } kCases[] = {{1, 8000}, {40000, 1}};
+    for (auto const& c : kCases) {
+      const rlim_t charge = c.maxmsg * 48 + std::min(c.maxmsg, 32768L) * 48 +
+                            c.maxmsg * c.msgsize;
+      struct mq_attr attr = {};
+      attr.mq_maxmsg = c.maxmsg;
+      attr.mq_msgsize = c.msgsize;
+      struct rlimit rl = {charge - 1, charge - 1};
+      TEST_CHECK_SUCCESS(setrlimit(RLIMIT_MSGQUEUE, &rl));
+      TEST_CHECK_ERRNO(
+          mq_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600, &attr),
+          EMFILE);
+      rl = {charge, charge};
+      TEST_CHECK_SUCCESS(setrlimit(RLIMIT_MSGQUEUE, &rl));
+      const mqd_t fd =
+          mq_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600, &attr);
+      TEST_CHECK_SUCCESS(fd);
+      TEST_CHECK_SUCCESS(mq_close(fd));
+      TEST_CHECK_SUCCESS(mq_unlink(name.c_str()));
+    }
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// Test that the charge of a queue is released once the queue has no name and
+// no descriptor refers to it, and that other errors come before EMFILE.
+TEST(MqTest, RlimitMsgqueueRelease) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+
+  const std::string name1 = "/" + NextTempBasename();
+  const std::string name2 = "/" + NextTempBasename();
+  const uid_t uid = absl::GetFlag(FLAGS_scratch_uid);
+  const auto rest = [&] {
+    TEST_CHECK_SUCCESS(syscall(SYS_setresuid, uid, -1, -1));
+    // There is room for one queue with these attributes, which is charged
+    // 8096 bytes.
+    struct rlimit rl = {12000, 12000};
+    TEST_CHECK_SUCCESS(setrlimit(RLIMIT_MSGQUEUE, &rl));
+    struct mq_attr attr = {};
+    attr.mq_maxmsg = 1;
+    attr.mq_msgsize = 8000;
+    const int oflag = O_RDWR | O_CREAT | O_EXCL;
+    const mqd_t fd1 = mq_open(name1.c_str(), oflag, 0600, &attr);
+    TEST_CHECK_SUCCESS(fd1);
+    TEST_CHECK_ERRNO(mq_open(name2.c_str(), oflag, 0600, &attr), EMFILE);
+
+    struct mq_attr bad_attr = {};
+    TEST_CHECK_ERRNO(mq_open(name2.c_str(), oflag, 0600, &bad_attr), EINVAL);
+    TEST_CHECK_ERRNO(mq_open(name1.c_str(), oflag, 0600, &attr), EEXIST);
+
+    // Opening an existing queue is not charged.
+    const mqd_t fd2 = mq_open(name1.c_str(), O_RDWR);
+    TEST_CHECK_SUCCESS(fd2);
+
+    // The charge remains while a descriptor refers to the unlinked queue.
+    TEST_CHECK_SUCCESS(mq_unlink(name1.c_str()));
+    TEST_CHECK_SUCCESS(mq_close(fd1));
+    TEST_CHECK_ERRNO(mq_open(name2.c_str(), oflag, 0600, &attr), EMFILE);
+    TEST_CHECK_SUCCESS(mq_close(fd2));
+
+    const mqd_t fd3 = mq_open(name2.c_str(), oflag, 0600, &attr);
+    TEST_CHECK_SUCCESS(fd3);
+    TEST_CHECK_SUCCESS(mq_close(fd3));
+    TEST_CHECK_SUCCESS(mq_unlink(name2.c_str()));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// Test that the charge of a queue removed using unlink(2) is released once no
+// descriptor refers to it.
+TEST(MqTest, RlimitMsgqueueUnlinkAsFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+  const std::string name1 = "/" + NextTempBasename();
+  const std::string name2 = "/" + NextTempBasename();
+  const std::string path1 = JoinPath(dir.path(), name1);
+  const uid_t uid = absl::GetFlag(FLAGS_scratch_uid);
+  const auto rest = [&] {
+    TEST_CHECK_SUCCESS(syscall(SYS_setresuid, uid, -1, -1));
+    struct rlimit rl = {12000, 12000};
+    TEST_CHECK_SUCCESS(setrlimit(RLIMIT_MSGQUEUE, &rl));
+    struct mq_attr attr = {};
+    attr.mq_maxmsg = 1;
+    attr.mq_msgsize = 8000;
+    const int oflag = O_RDWR | O_CREAT | O_EXCL;
+    const mqd_t fd1 = mq_open(name1.c_str(), oflag, 0600, &attr);
+    TEST_CHECK_SUCCESS(fd1);
+
+    TEST_CHECK_SUCCESS(unlink(path1.c_str()));
+    TEST_CHECK_ERRNO(mq_open(name2.c_str(), oflag, 0600, &attr), EMFILE);
+    TEST_CHECK_SUCCESS(mq_close(fd1));
+
+    const mqd_t fd2 = mq_open(name2.c_str(), oflag, 0600, &attr);
+    TEST_CHECK_SUCCESS(fd2);
+    TEST_CHECK_SUCCESS(mq_close(fd2));
+    TEST_CHECK_SUCCESS(mq_unlink(name2.c_str()));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace

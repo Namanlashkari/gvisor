@@ -25,7 +25,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // MqOpen implements mq_open(2).
@@ -58,6 +57,7 @@ func MqOpen(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	}
 
 	opts := openOpts(name, rOnly, wOnly, readWrite, create, exclusive, block)
+	opts.Counter = t.Kernel().GetUserCounters(t.Credentials().RealKUID)
 
 	r := t.IPCNamespace().PosixQueues()
 	queue, err := r.FindOrCreate(t, opts, linux.FileMode(mode), attrPtr)
@@ -119,9 +119,17 @@ func MqTimedsend(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	if _, err := t.CopyInBytes(msgAddr, msg.Text); err != nil {
 		return 0, nil, err
 	}
-	return 0, nil, mqWait(t, file, waiter.WritableEvents, haveDeadline, deadline, func() error {
-		return q.Send(msg)
-	})
+	w := newMqWaiter(file)
+	err = q.Send(msg, w)
+	if err == nil {
+		mqfs.TouchTimes(t, file, mqChangeTimes)
+		return 0, nil, nil
+	}
+	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) || w == nil {
+		return 0, nil, err
+	}
+	_, err = mqWait(t, q, w, haveDeadline, deadline)
+	return 0, nil, err
 }
 
 // MqTimedreceive implements mq_timedreceive(2).
@@ -148,12 +156,16 @@ func MqTimedreceive(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 		return 0, nil, linuxerr.EMSGSIZE
 	}
 
-	var msg *mq.Message
-	if err := mqWait(t, file, waiter.ReadableEvents, haveDeadline, deadline, func() error {
-		var err error
-		msg, err = q.Receive()
-		return err
-	}); err != nil {
+	w := newMqWaiter(file)
+	msg, err := q.Receive(w)
+	switch {
+	case err == nil:
+		mqfs.TouchTimes(t, file, mqChangeTimes)
+	case linuxerr.Equals(linuxerr.ErrWouldBlock, err) && w != nil:
+		if msg, err = mqWait(t, q, w, haveDeadline, deadline); err != nil {
+			return 0, nil, err
+		}
+	default:
 		return 0, nil, err
 	}
 	// The message is no longer in the queue, even if the copies below fail.
@@ -191,13 +203,13 @@ func MqGetsetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 	defer file.DecRef(t)
 
 	oldAttr := q.Attr()
-	flags := file.StatusFlags()
-	oldAttr.MqFlags = int64(flags & linux.O_NONBLOCK)
+	nonblocking := file.StatusFlags()&linux.O_NONBLOCK != 0
 	if newAddr != 0 {
-		flags = flags&^linux.O_NONBLOCK | uint32(newAttr.MqFlags)
-		if err := file.SetStatusFlags(t, t.Credentials(), flags); err != nil {
-			return 0, nil, err
-		}
+		nonblocking = file.SetNonblocking(newAttr.MqFlags&linux.O_NONBLOCK != 0)
+		mqfs.TouchTimes(t, file, linux.STATX_ATIME|linux.STATX_CTIME)
+	}
+	if nonblocking {
+		oldAttr.MqFlags = linux.O_NONBLOCK
 	}
 	if oldAddr != 0 {
 		if _, err := oldAttr.CopyOut(t, oldAddr); err != nil {
@@ -238,30 +250,30 @@ func getMqView(t *kernel.Task, mqdes int32) (*vfs.FileDescription, mq.View, erro
 	return file, q, nil
 }
 
-// mqWait calls op until it returns an error other than
-// linuxerr.ErrWouldBlock. Between calls, it waits for events in mask on file.
-// If haveDeadline is true, it returns ETIMEDOUT when the deadline passes. It
-// returns ERESTARTSYS if a signal interrupts the wait. It does not wait if
-// file has O_NONBLOCK.
-func mqWait(t *kernel.Task, file *vfs.FileDescription, mask waiter.EventMask, haveDeadline bool, deadline ktime.Time, op func() error) error {
-	err := op()
-	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) || file.StatusFlags()&linux.O_NONBLOCK != 0 {
-		return err
-	}
+// mqChangeTimes are the timestamps that a send or receive updates. A send or
+// receive that waits does not update them, since the call that gives it the
+// message or the space does.
+const mqChangeTimes = linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME
 
-	e, ch := waiter.NewChannelEntry(mask)
-	if err := file.EventRegister(&e); err != nil {
-		return err
+// newMqWaiter returns a waiter for a send or receive on file, or nil if file
+// has O_NONBLOCK.
+func newMqWaiter(file *vfs.FileDescription) *mq.Waiter {
+	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
+		return nil
 	}
-	defer file.EventUnregister(&e)
-	for {
-		if err := op(); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			return err
-		}
-		if err := t.BlockWithDeadlineFrom(ch, t.Kernel().RealtimeClock(), haveDeadline, deadline); err != nil {
-			return linuxerr.ConvertIntr(err, linuxerr.ERESTARTSYS)
-		}
+	return mq.NewWaiter()
+}
+
+// mqWait waits until the message of w has been sent or received, and returns
+// the message. If haveDeadline is true, it returns ETIMEDOUT when the deadline
+// passes. It returns ERESTARTSYS if a signal interrupts the wait.
+func mqWait(t *kernel.Task, q mq.View, w *mq.Waiter, haveDeadline bool, deadline ktime.Time) (*mq.Message, error) {
+	err := t.BlockWithDeadlineFrom(w.C, t.Kernel().RealtimeClock(), haveDeadline, deadline)
+	if msg, done := q.FinishWait(w); done {
+		return msg, nil
 	}
+	// w.C is notified only once the wait is done, so err is not nil here.
+	return nil, linuxerr.ConvertIntr(err, linuxerr.ERESTARTSYS)
 }
 
 func openOpts(name string, rOnly, wOnly, readWrite, create, exclusive, block bool) mq.OpenOpts {

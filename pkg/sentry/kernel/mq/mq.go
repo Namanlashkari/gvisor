@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -56,6 +57,14 @@ const (
 	msgSizeMin       = linux.MIN_MSGSIZEMAX  // Min value for max message size.
 	msgSizeLimit     = linux.DFLT_MSGSIZEMAX // Limit for max message size.
 	msgSizeHardLimit = linux.HARD_MSGSIZEMAX // Hard limit for max message size.
+)
+
+// A queue that holds up to n messages of up to s bytes is charged
+// n*msgOverhead + min(n, linux.MQ_PRIO_MAX)*priorityOverhead + n*s bytes
+// against RLIMIT_MSGQUEUE, as getrlimit(2) describes.
+const (
+	msgOverhead      = 48
+	priorityOverhead = 48
 )
 
 // Registry is a POSIX message queue registry.
@@ -119,6 +128,21 @@ type OpenOpts struct {
 	Create    bool
 	Exclusive bool
 	Block     bool
+
+	// Counter counts the bytes charged to the real user ID of the caller. A
+	// new queue is charged to it.
+	Counter ByteCounter
+}
+
+// ByteCounter counts the bytes charged to a user for message queues.
+type ByteCounter interface {
+	// IncMsgQueueBytes adds n to the count and returns true, unless the count
+	// would then be greater than limit. In that case, it returns false and
+	// does not change the count.
+	IncMsgQueueBytes(n, limit uint64) bool
+
+	// DecMsgQueueBytes subtracts n from the count.
+	DecMsgQueueBytes(n uint64)
 }
 
 // FindOrCreate creates a new POSIX message queue or opens an existing queue.
@@ -190,6 +214,9 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 	if err != nil {
 		return nil, err
 	}
+	if err := q.charge(opts.Counter, limits.FromContext(ctx).Get(limits.MessageQueueBytes).Cur); err != nil {
+		return nil, err
+	}
 	return r.impl.New(ctx, opts.Name, q, opts.Access, mode.Permissions(), flags)
 }
 
@@ -197,8 +224,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 // return a queue with default values, otherwise use attr to create a new queue,
 // and return an error if attributes are invalid.
 func (r *Registry) newQueueLocked(creds *auth.Credentials, attr *linux.MqAttr) (*Queue, error) {
-	// TODO(gvisor.dev/issue/136): Enforce RLIMIT_MSGQUEUE and the limit on
-	// the number of queues.
+	// TODO(gvisor.dev/issue/136): Enforce the limit on the number of queues.
 	if attr == nil {
 		return &Queue{
 			maxMessageCount: int64(maxMsgDefault),
@@ -281,21 +307,56 @@ type Queue struct {
 
 	// byteCount is the number of bytes of data in all messages in the queue.
 	byteCount uint64
+
+	// senders are the waiters that wait for space in the queue to send a
+	// message, oldest first. Senders wait only while the queue is full.
+	senders waiterList `state:"zerovalue"`
+
+	// receivers are the waiters that wait for a message, oldest first.
+	// Receivers wait only while the queue is empty.
+	receivers waiterList `state:"zerovalue"`
+
+	// counter is the counter that the queue is charged to, and chargedBytes
+	// is the number of bytes charged.
+	counter      ByteCounter
+	chargedBytes uint64
+
+	// fds is the number of message queue descriptions open for the queue.
+	fds int64
+
+	// unlinked is true once the queue has no name.
+	unlinked bool
+
+	// released is true once the queue has no name and no message queue
+	// description refers to it. No description can refer to it after that.
+	released bool
 }
 
 // View is a view into a message queue. Views should only be used in file
 // descriptions, but not inodes, because we use inodes to retrieve the actual
 // queue, and only FDs are responsible for providing user functionality.
 type View interface {
-	// Send adds msg to the queue. It returns linuxerr.ErrWouldBlock if the
-	// queue is full. The caller must check that msg.Text is no longer than
-	// the queue's message size, and that msg.Priority is valid.
-	Send(msg *Message) error
+	// Send gives msg to the receiver that has waited longest, if any.
+	// Otherwise, it adds msg to the queue. If the queue is full, Send returns
+	// linuxerr.ErrWouldBlock, and if w is not nil, it adds w to the senders
+	// that wait for space; the caller must then wait for w.C and call
+	// FinishWait. The caller must check that msg.Text is no longer than the
+	// queue's message size, and that msg.Priority is valid.
+	Send(msg *Message, w *Waiter) error
 
 	// Receive removes the message with the highest priority from the queue,
 	// and returns it. Of the messages with this priority, it removes the
-	// oldest one. It returns linuxerr.ErrWouldBlock if the queue is empty.
-	Receive() (*Message, error)
+	// oldest one. The message of the sender that has waited longest, if any,
+	// then takes the free space. If the queue is empty, Receive returns
+	// linuxerr.ErrWouldBlock, and if w is not nil, it adds w to the receivers
+	// that wait for a message; the caller must then wait for w.C and call
+	// FinishWait.
+	Receive(w *Waiter) (*Message, error)
+
+	// FinishWait ends the wait of w. If the message of w has been sent or
+	// received, FinishWait returns the message and true. Otherwise, it
+	// removes w from the waiters and returns false.
+	FinishWait(w *Waiter) (*Message, bool)
 
 	// Attr returns the attributes of the queue. MqFlags is 0.
 	Attr() linux.MqAttr
@@ -359,6 +420,49 @@ type Message struct {
 	Priority uint32
 }
 
+// Waiter is a sender or receiver that waits on a queue. Waiters are served in
+// the order in which they start to wait.
+type Waiter struct {
+	// waiterEntry links the Waiter into the senders or receivers of a queue.
+	waiterEntry
+
+	// C is notified when the message of the Waiter has been sent or received.
+	C chan struct{}
+
+	// The fields below are protected by the mutex of the queue that the
+	// Waiter waits on.
+
+	// list is the list that the Waiter is in, or nil if it is in none.
+	list *waiterList
+
+	// msg is the message that the Waiter sends, or the message that it
+	// received.
+	msg *Message
+
+	// done is true once msg has been sent or received.
+	done bool
+}
+
+// NewWaiter returns a new Waiter.
+func NewWaiter() *Waiter {
+	return &Waiter{C: make(chan struct{}, 1)}
+}
+
+// waitLocked adds w to l.
+func (w *Waiter) waitLocked(l *waiterList) {
+	l.PushBack(w)
+	w.list = l
+}
+
+// wakeLocked removes w from its list, records that its message has been sent
+// or received, and notifies w.C.
+func (w *Waiter) wakeLocked() {
+	w.list.Remove(w)
+	w.list = nil
+	w.done = true
+	w.C <- struct{}{}
+}
+
 // Subscriber represents a task registered for async notification from a Queue.
 //
 // +stateify savable
@@ -404,14 +508,34 @@ func (q *Queue) Flush(ctx context.Context) {
 }
 
 // Send implements View.Send.
-func (q *Queue) Send(msg *Message) error {
+func (q *Queue) Send(msg *Message, w *Waiter) error {
 	q.mu.Lock()
+	if r := q.receivers.Front(); r != nil {
+		// The queue is empty, so msg goes straight to the receiver.
+		r.msg = msg
+		r.wakeLocked()
+		q.mu.Unlock()
+		return nil
+	}
 	if q.messageCount >= q.maxMessageCount {
+		if w != nil {
+			w.msg = msg
+			w.waitLocked(&q.senders)
+		}
 		q.mu.Unlock()
 		return linuxerr.ErrWouldBlock
 	}
-	// Keep q.messages sorted by decreasing priority, and messages with the
-	// same priority in the order they were sent.
+	q.insertLocked(msg)
+	q.mu.Unlock()
+
+	q.queue.Notify(waiter.ReadableEvents)
+	return nil
+}
+
+// insertLocked adds msg to q.messages. It keeps q.messages sorted by
+// decreasing priority, and messages with the same priority in the order they
+// were sent.
+func (q *Queue) insertLocked(msg *Message) {
 	e := q.messages.Back()
 	for e != nil && e.Priority < msg.Priority {
 		e = e.Prev()
@@ -423,27 +547,103 @@ func (q *Queue) Send(msg *Message) error {
 	}
 	q.messageCount++
 	q.byteCount += uint64(len(msg.Text))
-	q.mu.Unlock()
-
-	q.queue.Notify(waiter.ReadableEvents)
-	return nil
 }
 
 // Receive implements View.Receive.
-func (q *Queue) Receive() (*Message, error) {
+func (q *Queue) Receive(w *Waiter) (*Message, error) {
 	q.mu.Lock()
 	msg := q.messages.Front()
 	if msg == nil {
+		if w != nil {
+			w.waitLocked(&q.receivers)
+		}
 		q.mu.Unlock()
 		return nil, linuxerr.ErrWouldBlock
 	}
 	q.messages.Remove(msg)
 	q.messageCount--
 	q.byteCount -= uint64(len(msg.Text))
+	if s := q.senders.Front(); s != nil {
+		// The queue was full, so the message of the sender takes the free
+		// space.
+		q.insertLocked(s.msg)
+		s.wakeLocked()
+		q.mu.Unlock()
+		return msg, nil
+	}
 	q.mu.Unlock()
 
 	q.queue.Notify(waiter.WritableEvents)
 	return msg, nil
+}
+
+// FinishWait implements View.FinishWait.
+func (q *Queue) FinishWait(w *Waiter) (*Message, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if w.done {
+		return w.msg, true
+	}
+	w.list.Remove(w)
+	w.list = nil
+	return nil, false
+}
+
+// charge charges the bytes that q may hold to counter. It returns EMFILE if
+// the count of counter would then be greater than limit.
+func (q *Queue) charge(counter ByteCounter, limit uint64) error {
+	n := uint64(q.maxMessageCount)
+	bytes := n*msgOverhead + min(n, linux.MQ_PRIO_MAX)*priorityOverhead + n*q.maxMessageSize
+	if !counter.IncMsgQueueBytes(bytes, limit) {
+		return linuxerr.EMFILE
+	}
+	q.counter = counter
+	q.chargedBytes = bytes
+	return nil
+}
+
+// FDOpened records that a new message queue description refers to q. It
+// returns false, and records nothing, if q has been released.
+func (q *Queue) FDOpened() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.released {
+		return false
+	}
+	q.fds++
+	return true
+}
+
+// FDReleased records that a message queue description that referred to q has
+// been released.
+func (q *Queue) FDReleased() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.fds--
+	q.releaseLocked()
+}
+
+// Unlinked records that q has no name.
+func (q *Queue) Unlinked() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.unlinked = true
+	q.releaseLocked()
+}
+
+// releaseLocked releases the charge of q and frees its messages once q has no
+// name and no message queue description refers to it, since no message can be
+// sent to or received from q then.
+func (q *Queue) releaseLocked() {
+	if !q.unlinked || q.fds > 0 || q.released {
+		return
+	}
+	q.released = true
+	q.counter.DecMsgQueueBytes(q.chargedBytes)
+	q.counter = nil
+	q.messages.Reset()
+	q.messageCount = 0
+	q.byteCount = 0
 }
 
 // Attr implements View.Attr.

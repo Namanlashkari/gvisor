@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -34,6 +35,9 @@ type queueInode struct {
 
 	// queue is the message queue backing this inode.
 	queue *mq.Queue
+
+	// timesMu serializes the updates of the timestamps by TouchTimes.
+	timesMu sync.Mutex `state:"nosave"`
 }
 
 var _ kernfs.Inode = (*queueInode)(nil)
@@ -79,6 +83,16 @@ func ViewOf(fd *vfs.FileDescription) (mq.View, bool) {
 	return qfd.queue, true
 }
 
+// TouchTimes updates the timestamps in mask, a mask of linux.STATX_ATIME,
+// linux.STATX_MTIME and linux.STATX_CTIME, of the queue that fd refers to. fd
+// must be a message queue description.
+func TouchTimes(ctx context.Context, fd *vfs.FileDescription, mask uint32) {
+	inode := fd.Impl().(*queueFD).inode.(*queueInode)
+	inode.timesMu.Lock()
+	defer inode.timesMu.Unlock()
+	inode.TouchTimes(ctx, mask)
+}
+
 // Init initializes a queueFD. Mostly copied from DynamicBytesFD.Init, but uses
 // the queueFD as FileDescriptionImpl.
 func (fd *queueFD) Init(m *vfs.Mount, d *kernfs.Dentry, data vfs.DynamicBytesSource, locks *vfs.FileLocks, flags uint32, creds *auth.Credentials) error {
@@ -117,7 +131,9 @@ func (fd *queueFD) PWrite(ctx context.Context, src usermem.IOSequence, offset in
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
-func (fd *queueFD) Release(context.Context) {}
+func (fd *queueFD) Release(context.Context) {
+	fd.inode.(*queueInode).queue.FDReleased()
+}
 
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (fd *queueFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
