@@ -57,6 +57,35 @@ func (q *queueInode) Keep() bool {
 	return true
 }
 
+// Open implements kernfs.Inode.Open.
+func (q *queueInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if !q.queue.FDOpened() {
+		return nil, linuxerr.ENOENT
+	}
+	fd := &statusFD{queue: q.queue}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, q.queue, q.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		q.queue.FDReleased()
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// statusFD is a description of a queue opened with open(2). Reading it gives
+// the status of the queue.
+//
+// +stateify savable
+type statusFD struct {
+	kernfs.DynamicBytesFD
+
+	// queue is the queue that the description refers to. Immutable.
+	queue *mq.Queue
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *statusFD) Release(context.Context) {
+	fd.queue.FDReleased()
+}
+
 // queueFD implements vfs.FileDescriptionImpl for FD backed by a POSIX message
 // queue. It's mostly similar to DynamicBytesFD, but implements more operations.
 //

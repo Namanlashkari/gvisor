@@ -119,16 +119,15 @@ func MqTimedsend(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	if _, err := t.CopyInBytes(msgAddr, msg.Text); err != nil {
 		return 0, nil, err
 	}
-	w := newMqWaiter(file)
-	err = q.Send(msg, w)
-	if err == nil {
-		mqfs.TouchTimes(t, file, mqChangeTimes)
-		return 0, nil, nil
-	}
-	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) || w == nil {
+	block, nice := mqBlocks(t, file)
+	w, err := q.Send(msg, block, nice)
+	if w != nil {
+		_, err = mqWait(t, q, w, haveDeadline, deadline)
 		return 0, nil, err
 	}
-	_, err = mqWait(t, q, w, haveDeadline, deadline)
+	if err == nil {
+		mqfs.TouchTimes(t, file, mqChangeTimes)
+	}
 	return 0, nil, err
 }
 
@@ -156,16 +155,14 @@ func MqTimedreceive(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 		return 0, nil, linuxerr.EMSGSIZE
 	}
 
-	w := newMqWaiter(file)
-	msg, err := q.Receive(w)
-	switch {
-	case err == nil:
+	block, nice := mqBlocks(t, file)
+	msg, w, err := q.Receive(block, nice)
+	if w != nil {
+		msg, err = mqWait(t, q, w, haveDeadline, deadline)
+	} else if err == nil {
 		mqfs.TouchTimes(t, file, mqChangeTimes)
-	case linuxerr.Equals(linuxerr.ErrWouldBlock, err) && w != nil:
-		if msg, err = mqWait(t, q, w, haveDeadline, deadline); err != nil {
-			return 0, nil, err
-		}
-	default:
+	}
+	if err != nil {
 		return 0, nil, err
 	}
 	// The message is no longer in the queue, even if the copies below fail.
@@ -255,13 +252,14 @@ func getMqView(t *kernel.Task, mqdes int32) (*vfs.FileDescription, mq.View, erro
 // message or the space does.
 const mqChangeTimes = linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME
 
-// newMqWaiter returns a waiter for a send or receive on file, or nil if file
-// has O_NONBLOCK.
-func newMqWaiter(file *vfs.FileDescription) *mq.Waiter {
+// mqBlocks returns true if a send or receive by t on file waits when it cannot
+// finish immediately, which is the case if file does not have O_NONBLOCK. It
+// then also returns the nice value of t.
+func mqBlocks(t *kernel.Task, file *vfs.FileDescription) (bool, int) {
 	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
-		return nil
+		return false, 0
 	}
-	return mq.NewWaiter()
+	return true, t.Niceness()
 }
 
 // mqWait waits until the message of w has been sent or received, and returns

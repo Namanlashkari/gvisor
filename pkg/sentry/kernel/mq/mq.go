@@ -309,11 +309,12 @@ type Queue struct {
 	byteCount uint64
 
 	// senders are the waiters that wait for space in the queue to send a
-	// message, oldest first. Senders wait only while the queue is full.
+	// message, in the order in which they are served. Senders wait only while
+	// the queue is full.
 	senders waiterList `state:"zerovalue"`
 
-	// receivers are the waiters that wait for a message, oldest first.
-	// Receivers wait only while the queue is empty.
+	// receivers are the waiters that wait for a message, in the order in
+	// which they are served. Receivers wait only while the queue is empty.
 	receivers waiterList `state:"zerovalue"`
 
 	// counter is the counter that the queue is charged to, and chargedBytes
@@ -321,14 +322,15 @@ type Queue struct {
 	counter      ByteCounter
 	chargedBytes uint64
 
-	// fds is the number of message queue descriptions open for the queue.
+	// fds is the number of file descriptions open for the queue, including
+	// those opened with open(2).
 	fds int64
 
 	// unlinked is true once the queue has no name.
 	unlinked bool
 
-	// released is true once the queue has no name and no message queue
-	// description refers to it. No description can refer to it after that.
+	// released is true once the queue has no name and no file description
+	// refers to it. No description can refer to it after that.
 	released bool
 }
 
@@ -336,22 +338,24 @@ type Queue struct {
 // descriptions, but not inodes, because we use inodes to retrieve the actual
 // queue, and only FDs are responsible for providing user functionality.
 type View interface {
-	// Send gives msg to the receiver that has waited longest, if any.
-	// Otherwise, it adds msg to the queue. If the queue is full, Send returns
-	// linuxerr.ErrWouldBlock, and if w is not nil, it adds w to the senders
-	// that wait for space; the caller must then wait for w.C and call
+	// Send gives msg to the first receiver that waits, if any. Otherwise, it
+	// adds msg to the queue. If the queue is full, Send returns
+	// linuxerr.ErrWouldBlock. If block is true, Send then also adds a new
+	// Waiter with nice value nice to the senders that wait for space, and
+	// returns it; the caller must then wait for the Waiter's C and call
 	// FinishWait. The caller must check that msg.Text is no longer than the
 	// queue's message size, and that msg.Priority is valid.
-	Send(msg *Message, w *Waiter) error
+	Send(msg *Message, block bool, nice int) (*Waiter, error)
 
 	// Receive removes the message with the highest priority from the queue,
 	// and returns it. Of the messages with this priority, it removes the
-	// oldest one. The message of the sender that has waited longest, if any,
-	// then takes the free space. If the queue is empty, Receive returns
-	// linuxerr.ErrWouldBlock, and if w is not nil, it adds w to the receivers
-	// that wait for a message; the caller must then wait for w.C and call
+	// oldest one. The message of the first sender that waits, if any, then
+	// takes the free space. If the queue is empty, Receive returns
+	// linuxerr.ErrWouldBlock. If block is true, Receive then also adds a new
+	// Waiter with nice value nice to the receivers that wait for a message,
+	// and returns it; the caller must then wait for the Waiter's C and call
 	// FinishWait.
-	Receive(w *Waiter) (*Message, error)
+	Receive(block bool, nice int) (*Message, *Waiter, error)
 
 	// FinishWait ends the wait of w. If the message of w has been sent or
 	// received, FinishWait returns the message and true. Otherwise, it
@@ -420,7 +424,8 @@ type Message struct {
 	Priority uint32
 }
 
-// Waiter is a sender or receiver that waits on a queue. Waiters are served in
+// Waiter is a sender or receiver that waits on a queue. Waiters with a lower
+// nice value are served first. Waiters with the same nice value are served in
 // the order in which they start to wait.
 type Waiter struct {
 	// waiterEntry links the Waiter into the senders or receivers of a queue.
@@ -428,6 +433,9 @@ type Waiter struct {
 
 	// C is notified when the message of the Waiter has been sent or received.
 	C chan struct{}
+
+	// nice is the nice value of the task that waits. Immutable.
+	nice int
 
 	// The fields below are protected by the mutex of the queue that the
 	// Waiter waits on.
@@ -443,15 +451,25 @@ type Waiter struct {
 	done bool
 }
 
-// NewWaiter returns a new Waiter.
-func NewWaiter() *Waiter {
-	return &Waiter{C: make(chan struct{}, 1)}
-}
-
-// waitLocked adds w to l.
-func (w *Waiter) waitLocked(l *waiterList) {
-	l.PushBack(w)
-	w.list = l
+// waitLocked returns a new Waiter with nice value nice and message msg, and
+// adds it to l after the waiters in l that are served before it.
+func waitLocked(l *waiterList, nice int, msg *Message) *Waiter {
+	w := &Waiter{
+		C:    make(chan struct{}, 1),
+		nice: nice,
+		list: l,
+		msg:  msg,
+	}
+	e := l.Back()
+	for e != nil && e.nice > nice {
+		e = e.Prev()
+	}
+	if e == nil {
+		l.PushFront(w)
+	} else {
+		l.InsertAfter(e, w)
+	}
+	return w
 }
 
 // wakeLocked removes w from its list, records that its message has been sent
@@ -508,28 +526,28 @@ func (q *Queue) Flush(ctx context.Context) {
 }
 
 // Send implements View.Send.
-func (q *Queue) Send(msg *Message, w *Waiter) error {
+func (q *Queue) Send(msg *Message, block bool, nice int) (*Waiter, error) {
 	q.mu.Lock()
 	if r := q.receivers.Front(); r != nil {
 		// The queue is empty, so msg goes straight to the receiver.
 		r.msg = msg
 		r.wakeLocked()
 		q.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	if q.messageCount >= q.maxMessageCount {
-		if w != nil {
-			w.msg = msg
-			w.waitLocked(&q.senders)
+		var w *Waiter
+		if block {
+			w = waitLocked(&q.senders, nice, msg)
 		}
 		q.mu.Unlock()
-		return linuxerr.ErrWouldBlock
+		return w, linuxerr.ErrWouldBlock
 	}
 	q.insertLocked(msg)
 	q.mu.Unlock()
 
 	q.queue.Notify(waiter.ReadableEvents)
-	return nil
+	return nil, nil
 }
 
 // insertLocked adds msg to q.messages. It keeps q.messages sorted by
@@ -550,15 +568,16 @@ func (q *Queue) insertLocked(msg *Message) {
 }
 
 // Receive implements View.Receive.
-func (q *Queue) Receive(w *Waiter) (*Message, error) {
+func (q *Queue) Receive(block bool, nice int) (*Message, *Waiter, error) {
 	q.mu.Lock()
 	msg := q.messages.Front()
 	if msg == nil {
-		if w != nil {
-			w.waitLocked(&q.receivers)
+		var w *Waiter
+		if block {
+			w = waitLocked(&q.receivers, nice, nil /* msg */)
 		}
 		q.mu.Unlock()
-		return nil, linuxerr.ErrWouldBlock
+		return nil, w, linuxerr.ErrWouldBlock
 	}
 	q.messages.Remove(msg)
 	q.messageCount--
@@ -569,12 +588,12 @@ func (q *Queue) Receive(w *Waiter) (*Message, error) {
 		q.insertLocked(s.msg)
 		s.wakeLocked()
 		q.mu.Unlock()
-		return msg, nil
+		return msg, nil, nil
 	}
 	q.mu.Unlock()
 
 	q.queue.Notify(waiter.WritableEvents)
-	return msg, nil
+	return msg, nil, nil
 }
 
 // FinishWait implements View.FinishWait.
@@ -602,8 +621,8 @@ func (q *Queue) charge(counter ByteCounter, limit uint64) error {
 	return nil
 }
 
-// FDOpened records that a new message queue description refers to q. It
-// returns false, and records nothing, if q has been released.
+// FDOpened records that a new file description refers to q. It returns false,
+// and records nothing, if q has been released.
 func (q *Queue) FDOpened() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -614,8 +633,8 @@ func (q *Queue) FDOpened() bool {
 	return true
 }
 
-// FDReleased records that a message queue description that referred to q has
-// been released.
+// FDReleased records that a file description that referred to q has been
+// released.
 func (q *Queue) FDReleased() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -632,8 +651,7 @@ func (q *Queue) Unlinked() {
 }
 
 // releaseLocked releases the charge of q and frees its messages once q has no
-// name and no message queue description refers to it, since no message can be
-// sent to or received from q then.
+// name and no file description refers to it.
 func (q *Queue) releaseLocked() {
 	if !q.unlinked || q.fds > 0 || q.released {
 		return
